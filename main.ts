@@ -492,6 +492,63 @@ function repairFromRRR(p, bestA, bestB, maxRows, counter) {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// Transpose-seed (Attempt D) for puzzles where plain RRR stalls.
+// ---------------------------------------------------------------------------
+// Plain RRR can stall for tens of thousands of iterations on the hardest
+// large puzzles (on i010 it plateaus at disagree ~226). The transposed
+// puzzle (rows <-> columns swapped) has different RRR dynamics and lands in
+// a different basin; transposing its best row projection back gives a much
+// better starting point than random. Pipeline (verified on i010):
+//   transpose RRR 3000 iters (beta 0.05) -> bestA_t (disagree ~248)
+//   -> seed a normal RRR run from it (beta 0.05, stopAt 12) -> disagree 2
+//   in ~6000 iters -> exact repair solves it.
+// Total ~9000 iterations (~15s). Deterministic: fixed seeds, work-based
+// budgets only. The seeded run uses a FRESH mulberry32(1) for the small
+// seeding noise so the trajectory matches the verified prototype exactly.
+function transposeSeedSolve(p, counter, rrrBudget) {
+  const { W, H } = p;
+  const runCapped = (rrr, planned, beta, kickEvery, stallWin, stopAt) => {
+    const cap = Math.max(0, Math.min(planned, rrrBudget.n));
+    const before = rrr.it;
+    const res = rrr.run(cap, beta, kickEvery, stallWin, stopAt);
+    rrrBudget.n -= (rrr.it - before);
+    return res;
+  };
+  // Phase 1: RRR on the transposed puzzle (rows <-> cols swapped).
+  const pt = { W: H, H: W, rows: p.cols, cols: p.rows };
+  const rrrT = new RRR(pt, 1);
+  const resT = runCapped(rrrT, 3000, 0.05, 0, 0, 0);
+  if (resT.solved) {
+    const g = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) g[y * W + x] = resT.grid[x * H + y];
+    return { grid: g, solved: true };
+  }
+  if (!rrrT.bestA) return { grid: null, solved: false };
+  // Phase 2: transpose bestA back and seed a normal RRR run from it.
+  const rrr = new RRR(p, 1);
+  const noiseRng = mulberry32(1);
+  for (let i = 0; i < W * H; i++) {
+    const y = (i / W) | 0, x = i % W;
+    rrr.x[i] = rrrT.bestA[x * H + y] + (noiseRng() - 0.5) * 0.1;
+  }
+  let lastRepaired = Infinity;
+  const tryRepair = () => {
+    if (!rrr.bestA || rrr.bestDisagree > 12 || rrr.bestDisagree >= lastRepaired) return null;
+    lastRepaired = rrr.bestDisagree;
+    return repairFromRRR(p, rrr.bestA, rrr.bestB, 16, counter);
+  };
+  for (let round = 0; ; round++) {
+    if (rrrBudget.n <= 0 || rrr.it >= 20000) break;
+    const res = runCapped(rrr, 5000, 0.05, 0, 0, 12);
+    if (res.solved) return { grid: res.grid, solved: true };
+    const rep = tryRepair();
+    if (rep) return { grid: rep, solved: true };
+    if (rrr.aborted) break;
+  }
+  return { grid: null, solved: false };
+}
+
 // Solve one large puzzle with RRR + repair. `rrrBudget` is the shared
 // {n} counter of RRR iterations still available for the whole run (global
 // cap, work-based). Returns {grid, solved}.
@@ -511,11 +568,23 @@ function solveLarge(p, counter, rrrBudget) {
   let rrr = new RRR(p, 1);
   let res = runCapped(rrr, 1500, 0.1, 0, 0, 0);
   if (res.solved) return { grid: res.grid, solved: true };
-  // Attempt B: deeper, very low beta + kicks; the workhorse. Run in rounds
-  // of 5000 iterations, stopping early when the disagreement reaches 4 so
-  // the cheap exact repair can be tried on the near-miss; resume the SAME
-  // run (same seed/beta) when the repair fails, because RRR is a continuing
-  // process and the solution may be a few thousand iterations further on.
+  // Attempt D: transpose-seed (tried BEFORE the long plain RRR, because it
+  // is faster on the hard puzzles and comparable on the medium ones).
+  // Plain RRR stalls on the hardest puzzles; the transposed dynamics give
+  // a far better starting point. Verified on i008/i009/i010: transpose
+  // 3000 iters -> seeded run reaches disagree <= 12 in ~6000 iters ->
+  // exact repair solves. Only run it when there is enough budget left
+  // for the full pipeline (~9000 iters).
+  if (rrrBudget.n >= 9000) {
+    const d = transposeSeedSolve(p, counter, rrrBudget);
+    if (d.solved) return { grid: d.grid, solved: true };
+  }
+  // Attempt B: deeper, very low beta + kicks; the workhorse (fallback when
+  // the transpose-seed does not solve). Run in rounds of 5000 iterations,
+  // stopping early when the disagreement reaches 4 so the cheap exact
+  // repair can be tried on the near-miss; resume the SAME run (same
+  // seed/beta) when the repair fails, because RRR is a continuing process
+  // and the solution may be a few thousand iterations further on.
   // Only repair when the disagreement strictly improved since the last
   // repair, so the same near-miss is never repaired twice.
   rrr = new RRR(p, 1);
@@ -612,7 +681,11 @@ const counter = { n: 0 };
 // the 60s wall even if the server's sandbox runs somewhat slower than this
 // machine. 27000 covers the measured need of the three solvable large
 // puzzles (i007 ~1150 + i008 ~8000-9500 + i009 ~15500 iterations).
-const rrrBudget = { n: 27000 };
+// Raised to 33000 for the transpose-seed workhorse (Attempt D, tried
+// before the long plain RRR): i007 ~1150 (A) + i008/i009/i010 ~10500 each
+// (A 1500 + D ~9000) = ~33000 worst case. Monitor the wall time — if the
+// run approaches 60s, lower the transpose/seeded caps rather than quality.
+const rrrBudget = { n: 33000 };
 for (let i = 0; i < ids.length; i++) {
   const id = ids[i];
   const p = parsePuzzle(readFileSync(`${I}/${id}/puzzle.txt`, 'utf8'));
