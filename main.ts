@@ -309,11 +309,259 @@ class Solver {
 }
 
 // ---------------------------------------------------------------------------
+// RRR / Divide-and-Concur for large puzzles (v2)
+// ---------------------------------------------------------------------------
+// The big random puzzles (60-70 a side) defeat line solving + cell DFS: after
+// propagation ~100% of cells are still unknown and every line has >=75k
+// consistent placements, so branching is hopeless. RRR works on a real-valued
+// grid x and two exact projections: P_row (each row -> the valid placement
+// closest to x, by an exact 1D DP) and P_col. One step: a = P_row(x),
+// b = P_col(2a - x), x += beta * (b - a). When a == b the grid satisfies
+// every row and every column clue, i.e. it is a solution. Small beta
+// (0.05-0.1) is essential: larger beta stalls at a large disagreement.
+// A "kick" (small seeded noise added to x when the best disagreement has
+// not improved for a while) helps escape near-miss traps. All budgets are
+// counted in iterations (work), never wall-clock time, and the RNG is seeded,
+// so two runs write identical bytes.
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+class RRR {
+  constructor(p, seed) {
+    this.p = p;
+    this.W = p.W; this.H = p.H; this.N = p.W * p.H;
+    this.rng = mulberry32(seed);
+    this.x = new Float64Array(this.N);
+    for (let i = 0; i < this.N; i++) this.x[i] = this.rng();
+    this.a = new Uint8Array(this.N);
+    this.r = new Float64Array(this.N);
+    this.b = new Uint8Array(this.N);
+    this.v = new Float64Array(Math.max(this.W, this.H));
+    this.maxK = 0;
+    for (const c of p.rows) this.maxK = Math.max(this.maxK, c.length);
+    for (const c of p.cols) this.maxK = Math.max(this.maxK, c.length);
+    this.Lmax = Math.max(this.W, this.H);
+    this.dp = new Float64Array((this.maxK + 1) * (this.Lmax + 1));
+    this.ch = new Int8Array((this.maxK + 1) * (this.Lmax + 1));
+    this.pref1 = new Float64Array(this.Lmax + 1);
+    this.bestDisagree = Infinity;
+    this.bestA = null;
+    this.bestB = null;
+    this.lastImprove = 0;
+    this.it = 0;
+    this.aborted = false;
+  }
+
+  // Closest valid placement to real values v[0..L): minimise sum (place-v)^2,
+  // i.e. sum place[i]*(1-2*v[i]). Exact DP; returns a fresh Uint8Array.
+  projectLine(clue, v, L) {
+    const K = clue.length, W = L + 1;
+    const { dp, ch, pref1 } = this;
+    for (let i = 0; i < L; i++) pref1[i + 1] = pref1[i] + (1 - 2 * v[i]);
+    for (let i = 0; i <= L; i++) dp[i] = 0;
+    // Column (j,0) is read (st=1 -> dp[prev+0]) but never written by the DP
+    // loop: j>=1 blocks in 0 cells is impossible -> Infinity. Without this
+    // the stale value corrupts the DP and the traceback can run off the end.
+    for (let j = 1; j <= K; j++) { dp[j * W] = Infinity; ch[j * W] = 0; }
+    for (let j = 1; j <= K; j++) {
+      const len = clue[j - 1], base = j * W, prev = (j - 1) * W;
+      for (let i = 1; i <= L; i++) {
+        let best = dp[base + i - 1];
+        let c = 0;
+        const st = i - len;
+        if (st >= 0) {
+          const pre = j === 1 ? dp[st] : (st >= 1 ? dp[prev + st - 1] : Infinity);
+          if (pre < Infinity) {
+            const val = pre + (pref1[i] - pref1[st]);
+            if (val < best) { best = val; c = 1; }
+          }
+        }
+        dp[base + i] = best; ch[base + i] = c;
+      }
+    }
+    const place = new Uint8Array(L);
+    let j = K, i = L;
+    while (j > 0) {
+      if (ch[j * W + i] === 1) {
+        const len = clue[j - 1], st = i - len;
+        for (let x = st; x < i; x++) place[x] = 1;
+        i = st - 1; j--;
+      } else i--;
+    }
+    return place;
+  }
+
+  // Run up to `iters` more iterations from the current state (resumable).
+  // Returns {solved, grid} on success, else {solved:false}. `stallWin`:
+  // abort early when the best disagreement has not improved for this many
+  // iterations and is still large (the run is hopeless; save the budget).
+  // `stopAt`: return early as soon as the best disagreement reaches this
+  // level, so the caller can try the cheap exact repair on the near-miss
+  // instead of burning more iterations.
+  run(iters, beta, kickEvery, stallWin, stopAt) {
+    const { p, W, H, N, x, a, r, b, v } = this;
+    for (let k = 0; k < iters; k++, this.it++) {
+      for (let y = 0; y < H; y++) {
+        for (let xx = 0; xx < W; xx++) v[xx] = x[y * W + xx];
+        a.set(this.projectLine(p.rows[y], v, W), y * W);
+      }
+      for (let i = 0; i < N; i++) r[i] = 2 * a[i] - x[i];
+      for (let xx = 0; xx < W; xx++) {
+        for (let y = 0; y < H; y++) v[y] = r[y * W + xx];
+        const pl = this.projectLine(p.cols[xx], v, H);
+        for (let y = 0; y < H; y++) b[y * W + xx] = pl[y];
+      }
+      let disagree = 0;
+      for (let i = 0; i < N; i++) if (a[i] !== b[i]) disagree++;
+      if (disagree === 0) return { solved: true, grid: a.slice() };
+      if (disagree < this.bestDisagree) {
+        this.bestDisagree = disagree;
+        this.bestA = a.slice();
+        this.bestB = b.slice();
+        this.lastImprove = this.it;
+        if (stopAt > 0 && disagree <= stopAt) return { solved: false, stoppedEarly: true };
+      }
+      if (stallWin > 0 && this.it - this.lastImprove >= stallWin && this.bestDisagree > 20) {
+        this.aborted = true;
+        return { solved: false };
+      }
+      if (kickEvery > 0 && this.it - this.lastImprove >= kickEvery) {
+        for (let i = 0; i < N; i++) x[i] += (this.rng() - 0.5) * 0.4;
+        this.lastImprove = this.it;
+      }
+      for (let i = 0; i < N; i++) x[i] += beta * (b[i] - a[i]);
+    }
+    return { solved: false };
+  }
+}
+
+// Seeded exact repair: RRR often stalls with the row projection `a` and the
+// column projection `b` disagreeing on a few cells. Unset ALL cells of the
+// rows that contain a disagreement, then run the exact DFS on that nearly
+// complete grid (the fixed cells constrain the free rows tightly). Expand
+// the unset set in a deterministic order (suspect rows, rows where a single
+// flip would fix a violated column, neighbours, then all rows by index)
+// until it solves or the row cap is hit. Returns the solved grid or null.
+function repairFromRRR(p, bestA, bestB, maxRows, counter) {
+  const { W, H } = p;
+  const suspectSet = new Set();
+  for (let i = 0; i < W * H; i++) if (bestA[i] !== bestB[i]) suspectSet.add((i / W) | 0);
+  const suspect = [...suspectSet].sort((x, y) => x - y);
+  // Fix rows: for each column violated in `a`, rows where flipping that one
+  // cell would make the column satisfy its clue.
+  const fixRows = new Set();
+  const same = (u, v) => u.length === v.length && u.every((x, i) => x === v[i]);
+  for (let x = 0; x < W; x++) {
+    const col = [];
+    for (let y = 0; y < H; y++) col.push(bestA[y * W + x]);
+    if (same(lineClueOf(col), p.cols[x])) continue;
+    for (let y = 0; y < H; y++) {
+      const col2 = col.slice(); col2[y] = 1 - col2[y];
+      if (same(lineClueOf(col2), p.cols[x])) fixRows.add(y);
+    }
+  }
+  const order = [...suspect];
+  const inOrder = new Set(order);
+  for (const r of [...fixRows].sort((x, y) => x - y)) {
+    if (!inOrder.has(r)) { order.push(r); inOrder.add(r); }
+  }
+  for (const r of suspect) {
+    for (const d of [1, -1, 2, -2]) {
+      const nr = r + d;
+      if (nr >= 0 && nr < H && !inOrder.has(nr)) { order.push(nr); inOrder.add(nr); }
+    }
+  }
+  for (let r = 0; r < H; r++) if (!inOrder.has(r)) { order.push(r); inOrder.add(r); }
+  const sv = new Solver(p, counter);
+  const start = counter.n;
+  for (let nRows = suspect.length; nRows <= Math.min(maxRows, H); nRows++) {
+    const rows = order.slice(0, nRows);
+    const g = new Int8Array(W * H);
+    for (let i = 0; i < W * H; i++) g[i] = bestA[i] === 1 ? F : E;
+    for (const y of rows) for (let x = 0; x < W; x++) g[y * W + x] = U;
+    sv.budget = start + 100000;
+    const r = sv.search(g, false);
+    if (r && verify(p, r)) return r;
+  }
+  return null;
+}
+
+// Solve one large puzzle with RRR + repair. `rrrBudget` is the shared
+// {n} counter of RRR iterations still available for the whole run (global
+// cap, work-based). Returns {grid, solved}.
+function solveLarge(p, counter, rrrBudget) {
+  // Run `rrr` for up to `planned` iterations (bounded by the remaining
+  // global budget) and deduct ONLY the iterations actually used, so an
+  // early stop (stopAt) refunds the unused budget to the later puzzles
+  // instead of wasting it.
+  const runCapped = (rrr, planned, beta, kickEvery, stallWin, stopAt) => {
+    const cap = Math.max(0, Math.min(planned, rrrBudget.n));
+    const before = rrr.it;
+    const res = rrr.run(cap, beta, kickEvery, stallWin, stopAt);
+    rrrBudget.n -= (rrr.it - before);
+    return res;
+  };
+  // Attempt A: fast, low beta; solves the easy large puzzles.
+  let rrr = new RRR(p, 1);
+  let res = runCapped(rrr, 1500, 0.1, 0, 0, 0);
+  if (res.solved) return { grid: res.grid, solved: true };
+  // Attempt B: deeper, very low beta + kicks; the workhorse. Run in rounds
+  // of 5000 iterations, stopping early when the disagreement reaches 4 so
+  // the cheap exact repair can be tried on the near-miss; resume the SAME
+  // run (same seed/beta) when the repair fails, because RRR is a continuing
+  // process and the solution may be a few thousand iterations further on.
+  // Only repair when the disagreement strictly improved since the last
+  // repair, so the same near-miss is never repaired twice.
+  rrr = new RRR(p, 1);
+  let lastRepaired = Infinity;
+  const tryRepair = () => {
+    if (!rrr.bestA || rrr.bestDisagree > 12 || rrr.bestDisagree >= lastRepaired) return null;
+    lastRepaired = rrr.bestDisagree;
+    return repairFromRRR(p, rrr.bestA, rrr.bestB, 16, counter);
+  };
+  for (let round = 0; ; round++) {
+    if (rrrBudget.n <= 0 || rrr.it >= 20000) break;
+    res = runCapped(rrr, 5000, 0.05, 1000, 2500, 4);
+    if (res.solved) return { grid: res.grid, solved: true };
+    const rep = tryRepair();
+    if (rep) return { grid: rep, solved: true };
+    if (rrr.aborted) break;
+  }
+  // Attempt C: a second seed, only when B never got close (if B reached a
+  // near-miss but did not solve, a fresh seed is a worse use of the budget
+  // than letting B run longer, and B already had that chance above).
+  if (rrr.bestDisagree > 12 && rrrBudget.n > 0) {
+    rrr = new RRR(p, 2);
+    res = runCapped(rrr, 6000, 0.05, 1000, 2500, 4);
+    if (res.solved) return { grid: res.grid, solved: true };
+    lastRepaired = Infinity;
+    const repC = tryRepair();
+    if (repC) return { grid: repC, solved: true };
+  }
+  // Unsolved: return the best row-satisfying grid (valid format; scores 0,
+  // same as any other unsolved output).
+  const g = new Int8Array(p.W * p.H);
+  if (rrr.bestA) for (let i = 0; i < g.length; i++) g[i] = rrr.bestA[i] === 1 ? F : E;
+  return { grid: g, solved: false };
+}
+
+// ---------------------------------------------------------------------------
 // Per-instance driver
 // ---------------------------------------------------------------------------
 // Solve one puzzle within `budget` work units (line solves), counted on the
-// shared counter `counter` (absolute cap). Returns {grid, solved}.
-function solvePuzzle(p, budget, counter) {
+// shared counter `counter` (absolute cap). Small puzzles (max side <= 50)
+// use the exact solver (propagation + probing + DFS), which solves them.
+// Large puzzles go to RRR + repair instead: the exact DFS wastes its whole
+// budget there without ever getting close.
+// Returns {grid, solved}.
+function solvePuzzle(p, budget, counter, rrrBudget) {
+  if (Math.max(p.W, p.H) > 50) return solveLarge(p, counter, rrrBudget);
   const sv = new Solver(p, counter);
   const start = counter.n;
   const cap = start + budget;
@@ -357,13 +605,21 @@ const RESERVE = 50000;
 
 const ids = readdirSync(I).sort();
 const counter = { n: 0 };
+// Global RRR iteration budget for the whole run (work-based, deterministic).
+// Calibrated from grade-local timings: one execution takes ~27s at a 22000
+// cap (~1.1ms/iteration on this VM), so 27000 iterations is ~33s; with the
+// small puzzles (~3s) and repairs (~1s) the run stays comfortably inside
+// the 60s wall even if the server's sandbox runs somewhat slower than this
+// machine. 27000 covers the measured need of the three solvable large
+// puzzles (i007 ~1150 + i008 ~8000-9500 + i009 ~15500 iterations).
+const rrrBudget = { n: 27000 };
 for (let i = 0; i < ids.length; i++) {
   const id = ids[i];
   const p = parsePuzzle(readFileSync(`${I}/${id}/puzzle.txt`, 'utf8'));
   const later = ids.length - i - 1;
   const avail = Math.max(0, TOTAL_BUDGET - counter.n - RESERVE * later);
   const budget = Math.min(INSTANCE_CAP, avail);
-  const { grid } = solvePuzzle(p, budget, counter);
+  const { grid } = solvePuzzle(p, budget, counter, rrrBudget);
   mkdirSync(`${O}/${id}`, { recursive: true });
   writeFileSync(`${O}/${id}/solution.txt`, gridText(p, grid));
 }
